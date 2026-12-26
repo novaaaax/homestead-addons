@@ -35,7 +35,53 @@ static void park(E e){
  invoke<void>(0x37B27ED0E86B4B03ull,e,true);
 }
 
+// Homestead replaces the appliance when the property streams back in.
+// Only trust an event from this game process, verified against the live world.
+static wchar_t eventsPath[1024];
+static E recent[8];
+static void readEvents(){
+ static long cursor=0;
+ static bool current=false;
+ static unsigned next=0;
+ WIN32_FILE_ATTRIBUTE_DATA st{};
+ if(!GetFileAttributesExW(eventsPath,GetFileExInfoStandard,&st))return;
+ if(st.nFileSizeHigh || st.nFileSizeLow>0x7fffffffUL)return;
+ if(st.nFileSizeLow<DWORD(cursor)){
+  cursor=0;current=false;next=0;for(auto& e:recent)e={};
+ }
+ if(st.nFileSizeLow==DWORD(cursor))return;
+ FILE *f=_wfsopen(eventsPath,L"rb",_SH_DENYNO);if(!f)return;
+ if(fseek(f,cursor,SEEK_SET)){fclose(f);return;}
+ char line[1536];
+ long start=cursor;
+ while(cursor-start<262144 && fgets(line,sizeof line,f)){
+  if(!strchr(line,'\n') && feof(f))break;
+  long offset=ftell(f);if(offset<0)break;cursor=offset;
+  if(auto s=strstr(line,"loaded into process ")){
+   current=strtoul(s+strlen("loaded into process "),nullptr,10)==GetCurrentProcessId();
+   next=0;for(auto& e:recent)e={};
+  }
+  if(!current)continue;
+  auto s=strstr(line,"making: an object of model ");
+  if(!s || strtoull(s+strlen("making: an object of model "),nullptr,16)!=fridgeKey)continue;
+  s=strstr(s,", entity ");E e{};
+  if(s&&sscanf(s,", entity %llx %llx",&e.a,&e.b)==2&&e.valid())recent[next++%8]=e;
+ }
+ fclose(f);
+}
+static bool matches(E e,V p){
+ return exists(e)&&model(e)==fridgeKey&&dist2(pos(e),p)<.25f;
+}
 static E findFridge(V p){
+ readEvents();
+ for(auto e:recent)if(matches(e,p))return e;
+ using Near=int(*)(int,const V*,float,E*,int);
+ auto nearby=reinterpret_cast<Near>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"),"worldGetNear"));
+ if(nearby){
+  E list[32]{};
+  int n=nearby(2,&p,1.8f,list,32);
+  for(int i=0;i<n&&i<32;i++)if(matches(list[i],p))return list[i];
+ }
  int items=invoke<int>(0xCCDFF9A55E50E9F7ull,true);
  if(!invoke<bool>(0xAC10A3892CF89A2Eull,items))return {};
  invoke<int>(0xF9ACE1E1A64A83B4ull,p,1.65f,items,3);
@@ -44,7 +90,7 @@ static E findFridge(V p){
  for(int i=0;i<m&&i<256;i++){
   int item=invoke<int>(0xF05489EDD8A5D1D3ull,i,items);
   E e=invoke<E>(0x2B1050F111FB3F50ull,item);
-  if(exists(e)&&model(e)==fridgeKey&&dist2(pos(e),p)<.04f){found=e;break;}
+  if(matches(e,p)){found=e;break;}
  }
  invoke<void>(0xEFAB646D8ED43960ull,items);
  return found;
@@ -89,6 +135,10 @@ static V saved;
 static bool located;
 static wchar_t layoutPath[1024];
 static void initPath(){
+ wchar_t base[900]={};
+ GetModuleFileNameW(nullptr,base,890);
+ auto end=wcsrchr(base,L'\\');if(end)*end=0;
+ swprintf(eventsPath,1024,L"%ls\\mods\\Homestead\\homestead.log",base);
  wchar_t dir[900]={};
  DWORD n=GetEnvironmentVariableW(L"LARP_DATA_DIR",dir,880);
  if(!n||n>879){
@@ -120,7 +170,7 @@ static void readLayout(){
  trace("Belville layout match %d",int(found));
 }
 static bool stockItem(int i){return exists(props[i]) && model(props[i])==shelf[i].key;}
-static bool live(){return located && exists(fridge) && model(fridge)==fridgeKey && dist2(pos(fridge),saved)<.04f;}
+static bool live(){return located && matches(fridge,saved);}
 static V point(int i,V at,float h){
  const Item& s=shelf[i];return relative(at,h,s.x,s.y,s.z);
 }
@@ -154,18 +204,31 @@ static void clearStock(){
  fridge={};
 }
 static void run(){
- initPath();recover();trace("1.0 cosmetic shelves ready");
- ULONGLONG poll=0,retry[count]={};int last=-1;
+ initPath();recover();trace("1.1 automatic restock ready");
+ ULONGLONG poll=0,retry[count]={},report=0;int last=-1;
  for(;;){
   scriptWait(250);
   auto now=GetTickCount64();
   if(now>=poll){readLayout();poll=now+1300;}
   E ped=player();
-  if(!located||!exists(ped)||dist2(pos(ped),saved)>(fridge.valid()?676.f:400.f)){
+  if(!located){
    clearStock();last=-1;scriptWait(650);continue;
   }
-  if(!live())fridge=findFridge(saved);
-  if(!live()){clearStock();last=-1;scriptWait(350);continue;}
+  if(!live()){
+   // Once stocked, keep the shelves for the full life of the appliance.
+   // Only start a new search near the house.
+   if(!exists(ped)||dist2(pos(ped),saved)>55.f*55.f){
+    clearStock();last=-1;scriptWait(650);continue;
+   }
+   fridge=findFridge(saved);
+   if(!live()){
+    if(now>=report){trace("Waiting for the saved Belville fridge");report=now+60000;}
+    clearStock();last=-1;scriptWait(350);continue;
+   }
+   trace("Found live Belville fridge, checking shelves");
+   for(auto &t:retry)t=0;
+   last=-1;
+  }
   V at=pos(fridge);float h=heading(fridge);
   if(!isfinite(h))continue;
   bool dirty=false;
